@@ -4,7 +4,7 @@ import dataclasses
 from collections.abc import Mapping, Sequence
 
 from lasagna_cli.decisions import build_decision_prompt, run_agent_decision
-from lasagna_cli.gitops import drop_snapshot, head_commit, restore_to, snapshot_commit
+from lasagna_cli.gitops import drop_snapshot, head_commit, reset_to, snapshot_commit
 from lasagna_cli.harness import main_skill_path
 from lasagna_cli.model import Decider, Phase
 from lasagna_cli.outputs import new_output_file
@@ -198,7 +198,7 @@ class Deciders:
         result = run_agent_decision(
             actor, kind, output, lambda command: run.run_command(command, env), children
         )
-        restore_to(ctx.worktree, saved or base)
+        reset_to(ctx.worktree, saved or base)
         if saved is not None:
             drop_snapshot(ctx.worktree, base)
 
