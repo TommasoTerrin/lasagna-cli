@@ -165,10 +165,7 @@ class SubPipelines:
             if state.status == "done":
                 return self._finish(phase, state)
             if state.status in ("failed", "cancelled"):
-                raise EngineError(
-                    f"child run '{child_id}' is {state.status}; "
-                    f"lasagna resume {run.ctx.run_id}"
-                )
+                return self._child_ended(phase, state)
             return self._drive(phase, handle)
         finally:
             if not held:
@@ -176,7 +173,6 @@ class SubPipelines:
 
     def _drive(self, phase: Phase, handle: ChildHandle) -> int | None:
         """Drive the child and turn its exit code into the result of the phase."""
-        run = self.run
         code = self.drive_child(handle.ctx, handle.writer)
         state = derive_state(read_events(handle.writer.path))
         if code == EXIT_OK:
@@ -184,12 +180,22 @@ class SubPipelines:
         if code == EXIT_WAITING:
             return code
         if code == 1:
-            failed = next((p for p in state.phases if p.state == "failed"), None)
-            where = (
-                f"phase {failed.phase} failed ({failed.reason})" if failed else "failed"
-            )
-            return run.fail(phase.id, "child_failed", f"{state.run_id}: {where}")
+            return self._child_ended(phase, state)
         raise KeyboardInterrupt
+
+    def _child_ended(self, phase: Phase, child: RunState) -> int | None:
+        """The child run failed or was cancelled: the parent phase fails with it.
+
+        A child closed by Ctrl+C (`interrupted`) makes the parent phase
+        `interrupted` too, with exit code 130 (PROTOCOL section 8).
+        """
+        failed = next((p for p in child.phases if p.state == "failed"), None)
+        if failed is not None and failed.reason == "interrupted":
+            raise KeyboardInterrupt
+        where = (
+            f"phase {failed.phase} failed ({failed.reason})" if failed else child.status
+        )
+        return self.run.fail(phase.id, "child_failed", f"{child.run_id}: {where}")
 
     def _finish(self, phase: Phase, child: RunState) -> int | None:
         """Check the outputs, merge the child's branch, record `phase_completed`."""

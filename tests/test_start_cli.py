@@ -133,14 +133,17 @@ def test_fixed_but_uncommitted_pipeline_is_refused_as_dirty(
     )
 
 
-def test_unsupported_feature_is_refused(committed_project: Path, monkeypatch) -> None:
+def test_a_pipeline_with_a_sub_pipeline_starts(
+    committed_project: Path, monkeypatch
+) -> None:
     write_pipeline(committed_project, base_pipeline("q"))
     data = base_pipeline("p")
     data["phases"][1] = {"id": "b", "needs": ["a"], "pipeline": "q"}
     write_pipeline(committed_project, data)
     commit(committed_project)
     result = start(monkeypatch, committed_project, "p")
-    refused(result, "phase 'b' of pipeline 'p': sub-pipelines are not supported yet")
+    assert result.exit_code == 0, result.output
+    assert run_log_path(committed_project, "p_01.b.1").is_file()
 
 
 def test_unknown_pipeline(ready: Path, monkeypatch) -> None:

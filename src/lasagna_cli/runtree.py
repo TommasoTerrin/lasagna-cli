@@ -1,6 +1,6 @@
 """A run together with its child runs, plus the I/O around the pure state."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -34,6 +34,12 @@ class RunTree:
     # "stopped": no process drives it and no phase is running (it stopped
     # between two phases); None otherwise (PROTOCOL section 9).
     interrupted_run: str | None = None
+
+    def walk(self) -> Iterator["RunTree"]:
+        """This run and, depth first, every run below it."""
+        yield self
+        for child in self.children:
+            yield from child.walk()
 
 
 DefinitionLoader = Callable[[Path, str], AbstractContextManager[Project]]

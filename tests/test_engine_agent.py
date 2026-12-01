@@ -13,9 +13,6 @@ from conftest import (
 )
 from test_runner import process_alive, wait_for
 
-from lasagna_cli.loader import load_project
-from lasagna_cli.support import unsupported_features
-
 
 def commit(root: Path, message: str = "pipeline") -> None:
     git("add", "-A", cwd=root)
@@ -253,11 +250,6 @@ def test_an_unresolvable_param_is_missing_input(fake_project: Path) -> None:
     failed = of_kind(result.events, "phase_failed")[0]
     assert failed["reason"] == "missing_input"
     assert "phases.zzz.outputs.x" in failed["detail"]
-
-
-def test_agent_actors_and_timeouts_are_no_longer_refused(fake_project: Path) -> None:
-    setup(fake_project, agent_phase(timeout="5s"))
-    assert unsupported_features(load_project(fake_project), "p") == []
 
 
 def read_lines(path: Path) -> list[dict]:
