@@ -16,6 +16,7 @@
   },
   "waiting": [],
   "interrupted": [],
+  "interrupted_run": null,
   "warnings": [
     "cannot read definition a1b2c3d; pending phases are not shown"
   ],
@@ -125,6 +126,7 @@
       },
       "waiting": [],
       "interrupted": [],
+      "interrupted_run": null,
       "warnings": [
         "cannot read definition a1b2c3d; pending phases are not shown"
       ],

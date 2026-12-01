@@ -27,22 +27,31 @@ from lasagna_cli.resolve import UnresolvedError, resolve_text
 from lasagna_cli.runenv import EXIT_WAITING, EngineError, RunEnv
 from lasagna_cli.runner import TimedOut, parse_duration
 from lasagna_cli.state import PhaseState, RunState
+from lasagna_cli.subpipelines import Merged, SubPipelines
 
 
 class PhaseExecutor:
     """Runs the machine, agent and human phases of the pipeline."""
 
-    def __init__(self, run: RunEnv, deciders: Deciders | None = None) -> None:
+    def __init__(
+        self,
+        run: RunEnv,
+        deciders: Deciders | None = None,
+        subs: SubPipelines | None = None,
+    ) -> None:
         self.run = run
         self.deciders = deciders or Deciders(run)
+        self.subs = subs
 
     def execute(self, phase_id: str, state: RunState) -> int | None:
         run = self.run
         ctx = run.ctx
         phase = ctx.pipeline.phase(phase_id)
+        if phase.pipeline is not None:
+            return self._execute_pipeline(phase, state)
         actor = run.actor(phase)
-        if phase.pipeline is not None or actor is None:
-            raise EngineError(f"phase '{phase_id}': sub-pipelines do not run yet")
+        if actor is None:
+            raise EngineError(f"phase '{phase_id}' has no actor")
         existing = run.phase_state(state, phase_id)
         if (
             phase.loop is not None
@@ -64,17 +73,120 @@ class PhaseExecutor:
             run.writer.append("phase_skipped", phase=full, reason="trigger")
             return None
 
+        inputs, failed = self._resolve_inputs(phase, state)
+        if inputs is None:
+            return failed
+
+        if actor.type == "human":
+            return self.open_manual(phase, full, inputs, state)
+        return self._run_iterations(phase, actor, inputs, state, 1)
+
+    def _resolve_inputs(
+        self, phase: Phase, state: RunState
+    ) -> tuple[dict[str, str] | None, int | None]:
+        """(inputs, None), or (None, exit code) when an input cannot be resolved."""
+        run = self.run
         inputs: dict[str, str] = {}
         scope = run.scope(state)
         for name, text in phase.inputs.items():
             try:
                 inputs[name] = resolve_text(text, scope)
             except UnresolvedError as error:
-                return run.fail(phase_id, "missing_input", f"{name}: {error}")
+                return None, run.fail(phase.id, "missing_input", f"{name}: {error}")
+        return inputs, None
 
-        if actor.type == "human":
-            return self.open_manual(phase, full, inputs, state)
-        return self._run_iterations(phase, actor, inputs, state, 1)
+    # -- sub-pipeline phases -----------------------------------------------
+
+    def _execute_pipeline(self, phase: Phase, state: RunState) -> int | None:
+        """A phase that runs another pipeline as a child run (PROTOCOL section 8).
+
+        With `loop`, every iteration is a child run merged as soon as it is done,
+        before the `until` decision, so the next child starts from a HEAD that
+        holds the work of the previous one.
+        """
+        run = self.run
+        if self.subs is None:
+            raise EngineError(f"phase '{phase.id}': sub-pipelines are not available")
+        existing = run.phase_state(state, phase.id)
+        if existing is not None and existing.mode == "pipeline":
+            if existing.state == "waiting":
+                return EXIT_WAITING  # the human decision of a loop is pending
+            if existing.state == "running":
+                return self._resume_pipeline(phase, existing, state)
+        elif existing is not None and existing.state == "running":
+            raise EngineError(f"phase '{phase.id}' is already running")
+        decision, stop = self.deciders.trigger(phase, state, existing)
+        if stop is not None:
+            return stop
+        if decision == "skip":
+            run.writer.append(
+                "phase_skipped", phase=run.full(phase.id), reason="trigger"
+            )
+            return None
+        inputs, failed = self._resolve_inputs(phase, state)
+        if inputs is None:
+            return failed
+        return self._pipeline_iterations(phase, inputs, 1, reenter=False)
+
+    def _pipeline_iterations(
+        self, phase: Phase, inputs: dict[str, str], iteration: int, *, reenter: bool
+    ) -> int | None:
+        """Iteration after iteration, each child merged before its decision."""
+        assert self.subs is not None
+        while True:
+            merged = self.subs.iterate(phase, inputs, iteration, reenter=reenter)
+            reenter = False
+            if isinstance(merged, int):
+                return merged
+            if phase.loop is None:
+                self.subs.complete(phase, merged)
+                return None
+            value, stop = self.deciders.loop_until(
+                phase, iteration, inputs, self.run.state(), merged.outputs
+            )
+            if stop is not None:
+                return stop
+            finished, code = self._after_pipeline_decision(
+                phase, iteration, value, merged
+            )
+            if finished:
+                return code
+            iteration += 1
+
+    def _after_pipeline_decision(
+        self, phase: Phase, iteration: int, value: str, merged: Merged
+    ) -> tuple[bool, int | None]:
+        """(True, exit code or None) when the phase ends, (False, None) to go on."""
+        assert self.subs is not None and phase.loop is not None
+        if value == "stop":
+            self.subs.complete(phase, merged)
+            return True, None
+        if iteration >= phase.loop.max_iterations:
+            detail = f"still not stopped after {phase.loop.max_iterations} iterations"
+            return True, self.run.fail(phase.id, "max_iterations", detail)
+        return False, None
+
+    def _resume_pipeline(
+        self, phase: Phase, existing: PhaseState, state: RunState
+    ) -> int | None:
+        """The phase is running: go on from its last iteration (PROTOCOL section 8)."""
+        assert self.subs is not None
+        iteration = existing.iteration or 1
+        inputs = dict(existing.inputs)
+        decided = [d for d in existing.decisions if d.kind == "loop"]
+        if phase.loop is not None and len(decided) == iteration:
+            # The merge of this iteration came before its decision: it is in the
+            # branch already, so only what follows the decision is left.
+            merged = self.subs.merged_child(phase, iteration)
+            finished, code = self._after_pipeline_decision(
+                phase, iteration, decided[-1].value, merged
+            )
+            if finished:
+                return code
+            return self._pipeline_iterations(
+                phase, inputs, iteration + 1, reenter=False
+            )
+        return self._pipeline_iterations(phase, inputs, iteration, reenter=True)
 
     # -- machine and agent phases, with or without `loop` ------------------
 

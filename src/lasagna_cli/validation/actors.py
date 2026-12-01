@@ -36,6 +36,12 @@ def _phase(project: Project, pipeline: Pipeline, phase: Phase) -> list[Issue]:
             )
         if phase.has_harness and actor.type != "agent":
             add("harness", "only allowed on phases run by an agent")
+    if phase.pipeline is not None and phase.timeout is not None:
+        add(
+            "timeout",
+            "not allowed on a sub-pipeline phase: the phases of the child "
+            "pipeline carry their own timeouts",
+        )
     child = project.pipelines.get(phase.pipeline) if phase.pipeline else None
     if child is not None:
         _check_sub_pipeline(child, phase, add)

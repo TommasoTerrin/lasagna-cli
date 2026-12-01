@@ -205,6 +205,19 @@ def test_missing_required_sub_pipeline_input(project):
     ) in check(project)
 
 
+def test_timeout_is_not_allowed_on_a_sub_pipeline_phase(project):
+    data = sub_pipeline(project)
+    data["phases"][1]["inputs"] = {"need": "x"}
+    data["phases"][1]["timeout"] = "5m"
+    write_pipeline(project, data)
+    assert Issue(
+        PIPE,
+        "phases[1].timeout",
+        "not allowed on a sub-pipeline phase: the phases of the child pipeline "
+        "carry their own timeouts",
+    ) in check(project)
+
+
 def test_undeclared_sub_pipeline_input(project):
     data = sub_pipeline(project)
     data["phases"][1]["inputs"] = {"need": "x", "zzz": "y"}

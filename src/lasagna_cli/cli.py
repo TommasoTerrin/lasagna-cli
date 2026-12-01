@@ -3,7 +3,7 @@
 import functools
 import re
 from collections.abc import Callable
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -15,7 +15,6 @@ from lasagna_cli.engine import Engine, RunContext
 from lasagna_cli.eventlog import CorruptLogError, EventWriter, read_events
 from lasagna_cli.gitops import (
     GitError,
-    add_worktree,
     has_identity,
     head_commit,
     lasagna_changes,
@@ -23,19 +22,21 @@ from lasagna_cli.gitops import (
 )
 from lasagna_cli.ids import check_custom_id, next_run_id, project_lock
 from lasagna_cli.loader import load_project
-from lasagna_cli.locking import FileLock, LockBusyError
+from lasagna_cli.locking import FileLock, LockBusyError, LockSet
 from lasagna_cli.project import NotAGitRepoError, find_repo_root
 from lasagna_cli.refs import (
     RefError,
     parse_decide_args,
-    resolve_phase,
     resolve_run,
+    resolve_target,
+    root_run_of,
     split_run_phase,
 )
-from lasagna_cli.runs import run_lock_path, run_log_path
+from lasagna_cli.runs import is_child_id, run_lock_path, run_log_path
+from lasagna_cli.runstart import begin_run
 from lasagna_cli.runtree import load_root_summaries, load_run_tree
 from lasagna_cli.scaffold import init_project
-from lasagna_cli.session import RunBusyError, Session, open_session, open_writer
+from lasagna_cli.session import RunBusyError, Session, open_chain
 from lasagna_cli.state import derive_state
 from lasagna_cli.status import (
     render_json,
@@ -43,7 +44,6 @@ from lasagna_cli.status import (
     render_runs_text,
     render_text,
 )
-from lasagna_cli.support import unsupported_features
 from lasagna_cli.validation import validate_project
 
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -291,9 +291,6 @@ def _start_from_snapshot(
         raise _fail_all(errors)
     if pipeline not in snapshot.pipelines:
         raise _fail(f"unknown pipeline '{pipeline}' in commit {commit[:12]}")
-    unsupported = unsupported_features(snapshot, pipeline)
-    if unsupported:
-        raise _fail_all(unsupported)
 
     definition = snapshot.pipelines[pipeline]
     starter = as_actor or "human"
@@ -331,23 +328,18 @@ def _start_from_snapshot(
             chosen = next_run_id(root, pipeline, config.branch_prefix)
         run_lock = FileLock(run_lock_path(root, chosen))
         run_lock.acquire()
-        relative = PurePosixPath(config.worktrees_dir.replace("\\", "/")) / chosen
-        worktree = root / relative
-        branch = f"{config.branch_prefix}{chosen}"
-        add_worktree(root, worktree, branch, commit)
-        writer = EventWriter(run_log_path(root, chosen), chosen, run_lock)
-        extra: dict[str, object] = {"bind": bind} if bind else {}
-        writer.append(
-            "run_started",
+        writer, worktree, branch = begin_run(
+            root,
+            snapshot,
+            run_id=chosen,
             pipeline=pipeline,
             by=starter,
             inputs=values,
             parent=None,
-            worktree=relative.as_posix(),
-            branch=branch,
             base_commit=commit,
             definition=commit,
-            **extra,
+            bind=bind,
+            lock=run_lock,
         )
     except BaseException:
         if run_lock is not None:
@@ -377,31 +369,40 @@ def _start_from_snapshot(
 
 
 def _report(ctx: RunContext, code: int) -> None:
-    """Say how the command ended and, for a wait, what the human can do."""
+    """Say how the command ended and, for a wait, what the human can do.
+
+    `ctx` is the root run. The hints walk the tree of runs: each one names the
+    run that waits (a child's id for a child's phase) and uses that run's own
+    pipeline for the options of a route.
+    """
     run_id = ctx.run_id
     if code == EXIT_WAITING:
-        state = derive_state(read_events(run_log_path(ctx.root, run_id)))
         typer.echo(f"Run {run_id}: waiting for a human")
-        for wait in state.waiting:
-            phase = wait.phase.removeprefix(f"{ctx.pipeline.name}/")
-            if wait.for_ == "trigger":
-                options = "start|skip"
-            elif wait.for_ == "loop":
-                options = "stop|continue"
-            else:
-                options = "|".join(ctx.pipeline.children(phase))
-            typer.echo(
-                f"  {wait.phase} ({wait.for_}, by {wait.by}): "
-                f"lasagna decide {run_id} {phase} {options}"
-            )
-        for item in state.phases:
-            if item.state == "running" and item.mode == "manual":
-                phase = item.phase.removeprefix(f"{ctx.pipeline.name}/")
-                has_command = "command" in ctx.pipeline.phase(phase).with_
-                verbs = "run|done|fail" if has_command else "done|fail"
+        tree = load_run_tree(ctx.root, run_id, definition_loader=None)
+        for node in tree.walk():
+            state = node.state
+            pipeline = ctx.project.pipelines[state.pipeline]
+            for wait in state.waiting:
+                phase = wait.phase.removeprefix(f"{state.prefix}/")
+                if wait.for_ == "trigger":
+                    options = "start|skip"
+                elif wait.for_ == "loop":
+                    options = "stop|continue"
+                else:
+                    options = "|".join(pipeline.children(phase))
                 typer.echo(
-                    f"  {item.phase} (manual): lasagna phase {verbs} {run_id} {phase}"
+                    f"  {wait.phase} ({wait.for_}, by {wait.by}): "
+                    f"lasagna decide {state.run_id} {phase} {options}"
                 )
+            for item in state.phases:
+                if item.state == "running" and item.mode == "manual":
+                    phase = item.phase.removeprefix(f"{state.prefix}/")
+                    has_command = "command" in pipeline.phase(phase).with_
+                    verbs = "run|done|fail" if has_command else "done|fail"
+                    typer.echo(
+                        f"  {item.phase} (manual): "
+                        f"lasagna phase {verbs} {state.run_id} {phase}"
+                    )
     else:
         outcome = {EXIT_OK: "done", EXIT_FAILED: "failed"}
         typer.echo(f"Run {run_id}: {outcome.get(code, 'interrupted')}")
@@ -425,9 +426,9 @@ def decide(
     root = require_project_root()
     try:
         run_arg, phase_arg, value = parse_decide_args(root, args)
-        run_id = resolve_run(root, run_arg)
-        with open_session(root, run_id) as session:
-            _decide(root, session, phase_arg, value)
+        run_id, full = resolve_target(root, run_arg, phase_arg)
+        with LockSet(root) as locks, open_chain(root, run_id, locks) as chain:
+            _decide(chain, locks, full, value)
     except RefError as error:
         raise _fail(str(error)) from None
     except RunBusyError:
@@ -436,13 +437,14 @@ def decide(
         raise _fail(str(error)) from None
 
 
-def _decide(root: Path, session: Session, phase_arg: str | None, value: str) -> None:
+def _decide(chain: list[Session], locks: LockSet, full: str, value: str) -> None:
+    """Record the decision in the run that waits, then drive from the root run."""
+    session, top = chain[-1], chain[0]
     ctx = session.ctx
     state = session.state()
     if state.status in ("done", "failed", "cancelled"):
         raise _fail(f"run '{ctx.run_id}' is {state.status}; nothing to decide")
-    full = resolve_phase(load_run_tree(root, ctx.run_id), phase_arg)
-    phase_id = full.removeprefix(f"{ctx.pipeline.name}/")
+    phase_id = full.removeprefix(f"{ctx.prefix}/")
     waits = [w for w in state.waiting if w.phase == full]
     if not waits:
         raise _fail(f"phase '{phase_id}' is not waiting for a decision")
@@ -461,7 +463,7 @@ def _decide(root: Path, session: Session, phase_arg: str | None, value: str) -> 
     session.writer.append(
         "decision", phase=full, kind=wait.for_, by=wait.by, value=value
     )
-    _report(ctx, Engine(ctx, session.writer).drive())
+    _report(top.ctx, Engine(top.ctx, top.writer, locks=locks).drive())
 
 
 RunPhaseArgs = Annotated[
@@ -479,18 +481,21 @@ def _manual_command(args: list[str] | None, action) -> None:
     root = require_project_root()
     try:
         run_arg, phase_arg = split_run_phase(root, args or [])
-        run_id = resolve_run(root, run_arg)
-        with open_session(root, run_id) as session:
+        run_id, full = resolve_target(root, run_arg, phase_arg, manual_only=True)
+        with LockSet(root) as locks, open_chain(root, run_id, locks) as chain:
+            session, top = chain[-1], chain[0]
             ctx = session.ctx
             state = session.state()
             if state.status in ("done", "failed", "cancelled"):
                 raise _fail(f"run '{run_id}' is {state.status}; nothing to do")
-            phase_id = _open_manual_phase(ctx, state, phase_arg)
-            engine = Engine(ctx, session.writer)
+            phase_id = _open_manual_phase(ctx, state, full)
+            engine = Engine(ctx, session.writer, locks=locks)
             code = action(engine, ctx.pipeline.phase(phase_id))
-            if code is None:
-                code = engine.drive()
-            _report(ctx, code)
+            if code is None or len(chain) > 1:
+                # What happened in a child run reaches its parents only when the
+                # root run is driven again.
+                code = Engine(top.ctx, top.writer, locks=locks).drive()
+            _report(top.ctx, code)
     except RefError as error:
         raise _fail(str(error)) from None
     except RunBusyError:
@@ -500,7 +505,7 @@ def _manual_command(args: list[str] | None, action) -> None:
 
 
 def _open_manual_phase(ctx: RunContext, state, given: str | None) -> str:
-    prefix = f"{ctx.pipeline.name}/"
+    prefix = f"{ctx.prefix}/"
     open_names = [
         p.phase for p in state.phases if p.state == "running" and p.mode == "manual"
     ]
@@ -569,6 +574,29 @@ def phase_fail(
     _manual_command(args, action)
 
 
+def _refuse_child(root: Path, run_id: str, command: str) -> None:
+    """`cancel`, `clean` and `resume` act on a root run, never on a child."""
+    if is_child_id(run_id):
+        raise _fail(
+            f"'{run_id}' is a child run; {command} acts on its root run "
+            f"'{root_run_of(root, run_id)}'"
+        )
+
+
+def _lock_tree(root: Path, locks: LockSet, run_id: str) -> list[EventWriter]:
+    """Writers of the run and of every run below it, locks taken root to leaf."""
+    tree = load_run_tree(root, run_id, definition_loader=None)
+    writers = []
+    for node in tree.walk():
+        rid = node.state.run_id
+        try:
+            lock = locks.acquire(rid)
+        except LockBusyError:
+            raise RunBusyError(rid) from None
+        writers.append(EventWriter(run_log_path(root, rid), rid, lock))
+    return writers
+
+
 @app.command()
 def cancel(
     run: Annotated[
@@ -576,7 +604,7 @@ def cancel(
         typer.Argument(help="Run id. Omit it when only one run is active."),
     ] = None,
 ) -> None:
-    """Cancel a waiting or interrupted run."""
+    """Cancel a waiting or interrupted run, and the child runs still active."""
     root = require_project_root()
     try:
         run_id = resolve_run(
@@ -585,13 +613,20 @@ def cancel(
             lambda t: t.status in ("waiting", "running"),
             "waiting or running",
         )
-        with open_writer(root, run_id) as writer:
-            status = derive_state(read_events(writer.path)).status
+        _refuse_child(root, run_id, "cancel")
+        with LockSet(root) as locks:
+            writers = _lock_tree(root, locks, run_id)
+            status = derive_state(read_events(writers[0].path)).status
             if status not in ("waiting", "running"):
                 raise _fail(
                     f"run '{run_id}' is {status}; only an active run can be cancelled"
                 )
-            writer.append("run_completed", status="cancelled", outputs={})
+            for writer in reversed(writers):  # children first
+                if derive_state(read_events(writer.path)).status in (
+                    "waiting",
+                    "running",
+                ):
+                    writer.append("run_completed", status="cancelled", outputs={})
     except RefError as error:
         raise _fail(str(error)) from None
     except RunBusyError:
@@ -608,34 +643,44 @@ def clean(
         typer.Argument(help="Run id. Omit it when only one run can be cleaned."),
     ] = None,
 ) -> None:
-    """Remove the worktree of a finished run; branch and log stay."""
+    """Remove the worktrees of a finished run and its child runs; branches stay."""
     root = require_project_root()
 
     def cleanable(tree) -> bool:
         concluded = tree.status in ("done", "failed", "cancelled")
-        return concluded and (root / tree.state.worktree).exists()
+        return concluded and any(
+            (root / node.state.worktree).exists() for node in tree.walk()
+        )
 
     try:
         run_id = resolve_run(root, run, cleanable, "ready to clean")
-        with open_writer(root, run_id) as writer:
-            state = derive_state(read_events(writer.path))
+        _refuse_child(root, run_id, "clean")
+        with LockSet(root) as locks:
+            writers = _lock_tree(root, locks, run_id)
+            state = derive_state(read_events(writers[0].path))
             if state.status not in ("done", "failed", "cancelled"):
                 raise _fail(
                     f"run '{run_id}' is {state.status}; "
                     "only a finished run can be cleaned"
                 )
-            path = root / state.worktree
-            if not path.exists():
-                typer.echo(f"Worktree of {run_id} is already removed")
-                return
-            remove_worktree(root, path)
+            removed = []
+            for writer in reversed(writers):  # children first
+                node = derive_state(read_events(writer.path))
+                path = root / node.worktree
+                if path.exists():
+                    remove_worktree(root, path)
+                    removed.append(node.run_id)
     except RefError as error:
         raise _fail(str(error)) from None
     except RunBusyError:
         raise _fail("run is being advanced by another command") from None
-    except (CorruptLogError, GitError) as error:
+    except (CorruptLogError, GitError, OSError) as error:
         raise _fail(str(error)) from None
-    typer.echo(f"Removed worktree of {run_id}")
+    if not removed:
+        typer.echo(f"Worktree of {run_id} is already removed")
+        return
+    for removed_id in removed:
+        typer.echo(f"Removed worktree of {removed_id}")
 
 
 def main() -> None:

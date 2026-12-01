@@ -112,11 +112,11 @@ def test_interrupt_between_phases_only_closes_the_run(
     real = engine_module.next_step
     calls = []
 
-    def flaky(pipeline, state):
+    def flaky(pipeline, state, prefix=None):
         calls.append(1)
         if len(calls) == 2:
             raise KeyboardInterrupt
-        return real(pipeline, state)
+        return real(pipeline, state, prefix)
 
     monkeypatch.setattr(engine_module, "next_step", flaky)
     result = drive_run(committed_project, "p")
@@ -174,19 +174,21 @@ def test_start_exits_130_when_interrupted_and_releases_the_lock(
     assert "failed" in status.output
 
 
-def test_start_interrupted_before_the_run_exists_writes_no_log(
+def test_start_interrupted_while_creating_the_worktree_leaves_only_run_started(
     committed_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     setup(committed_project, machine("a"))
-    import lasagna_cli.cli as cli_module
+    import lasagna_cli.runstart as runstart_module
 
-    monkeypatch.setattr(cli_module, "add_worktree", raise_interrupt)
+    monkeypatch.setattr(runstart_module, "ensure_worktree", raise_interrupt)
     monkeypatch.chdir(committed_project)
     result = invoke("start", "p")
     assert result.exit_code == 130, result.output
     assert "interrupted" in result.output
-    assert not run_log_path(committed_project, "p_01").exists()
+    events = read_events(run_log_path(committed_project, "p_01"))
+    assert [e["event"] for e in events] == ["run_started"]
     assert FileLock.is_free(run_lock_path(committed_project, "p_01"))
+    assert "worktree not created" in invoke("status", "p_01").output
 
 
 def test_phase_done_interrupted_exits_130(

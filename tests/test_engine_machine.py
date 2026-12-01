@@ -4,10 +4,8 @@ import pytest
 from conftest import drive_run, git, machine_pipeline, write_pipeline
 
 from lasagna_cli.eventlog import read_events
-from lasagna_cli.loader import load_project
 from lasagna_cli.runner import Interrupted
 from lasagna_cli.state import derive_state
-from lasagna_cli.support import unsupported_features
 
 
 def commit(root: Path, message: str = "pipeline") -> None:
@@ -493,53 +491,3 @@ def test_event_log_is_valid_and_replayable(committed_project: Path) -> None:
         ("p/a", "done"),
         ("p/b", "done"),
     ]
-
-
-def features(root: Path, *phases: dict, **pipeline) -> list[str]:
-    write_pipeline(root, {"name": "p", "phases": list(phases), **pipeline})
-    return unsupported_features(load_project(root), "p")
-
-
-def test_supported_pipeline_has_no_refused_features(project: Path) -> None:
-    assert features(project, machine("a", "true")) == []
-
-
-@pytest.mark.parametrize(
-    ("phase", "text"),
-    [
-        ({"id": "x", "pipeline": "other"}, "sub-pipelines are not supported yet"),
-    ],
-)
-def test_unsupported_features_are_listed(project: Path, phase: dict, text: str) -> None:
-    messages = features(project, phase)
-    assert any(
-        m.startswith("phase 'x' of pipeline 'p': ") and text in m for m in messages
-    ), messages
-
-
-def test_interactive_phases_and_agent_deciders_are_supported(project: Path) -> None:
-    assert features(project, {"id": "x", "actor": "claude", "interactive": True}) == []
-    trigger = {"by": "claude", "prompt": "go"}
-    assert features(project, machine("x", "true", trigger=trigger)) == []
-
-
-def test_loop_on_a_human_phase_is_left_to_validation(project: Path) -> None:
-    phase = {
-        "id": "x",
-        "actor": "human",
-        "loop": {"max_iterations": 2, "until": {"by": "machine", "check": "true"}},
-    }
-    assert features(project, phase) == []
-
-
-def test_unsupported_features_follow_sub_pipelines(project: Path) -> None:
-    write_pipeline(
-        project,
-        {
-            "name": "inner",
-            "phases": [{"id": "z", "pipeline": "other"}],
-        },
-    )
-    messages = features(project, {"id": "x", "pipeline": "inner"})
-    assert any("phase 'x' of pipeline 'p'" in m for m in messages)
-    assert any("phase 'z' of pipeline 'inner'" in m for m in messages)

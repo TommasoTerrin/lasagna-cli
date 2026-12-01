@@ -2,9 +2,7 @@ from pathlib import Path
 
 from conftest import drive_run, git, redrive, write_pipeline
 
-from lasagna_cli.loader import load_project
 from lasagna_cli.state import derive_state
-from lasagna_cli.support import unsupported_features
 
 
 def machine(id: str, command: str, *needs: str, **extra) -> dict:
@@ -217,32 +215,3 @@ def test_machine_and_human_deciders_in_the_same_pipeline(
     assert result.code == 0
     decided = of_kind(result.events, "decision")
     assert [d["by"] for d in decided] == ["machine", "human"]
-
-
-def test_human_phases_and_deciders_are_no_longer_refused(project: Path) -> None:
-    write_pipeline(
-        project,
-        {
-            "name": "p",
-            "phases": [human("a", trigger={"by": "human"}), human("b", "a")],
-        },
-    )
-    assert unsupported_features(load_project(project), "p") == []
-
-
-def test_agent_deciders_are_supported(project: Path) -> None:
-    write_pipeline(
-        project,
-        {
-            "name": "p",
-            "phases": [
-                {
-                    "id": "a",
-                    "actor": "machine",
-                    "with": {"command": "true"},
-                    "trigger": {"by": "claude", "prompt": "go"},
-                }
-            ],
-        },
-    )
-    assert unsupported_features(load_project(project), "p") == []

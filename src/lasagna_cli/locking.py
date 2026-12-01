@@ -78,6 +78,61 @@ class FileLock:
         self.release()
 
 
+class LockSet:
+    """The run locks one process holds, taken from the root run down to a child.
+
+    A second `FileLock` on the same file inside one process would fail, so a run
+    already held is handed back as it is. Callers request the root first
+    (PROTOCOL section 7).
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._locks: dict[str, FileLock] = {}
+
+    def acquire(self, run_id: str) -> FileLock:
+        """The lock of the run, taken if needed; `LockBusyError` if held elsewhere."""
+        from lasagna_cli.runs import run_lock_path
+
+        held = self._locks.get(run_id)
+        if held is not None:
+            return held
+        lock = FileLock(run_lock_path(self.root, run_id))
+        lock.acquire()
+        self._locks[run_id] = lock
+        return lock
+
+    def adopt(self, run_id: str, lock: FileLock) -> None:
+        """Register a lock that was taken elsewhere; `release_all` releases it too."""
+        self._locks[run_id] = lock
+
+    def holds(self, run_id: str) -> bool:
+        return run_id in self._locks
+
+    def release(self, run_id: str) -> None:
+        """Release the lock of one run, if the set holds it."""
+        lock = self._locks.pop(run_id, None)
+        if lock is not None:
+            lock.release()
+
+    def release_all(self) -> None:
+        """Release every lock of the set, last taken first."""
+        while self._locks:
+            _, lock = self._locks.popitem()
+            lock.release()
+
+    def __enter__(self) -> "LockSet":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.release_all()
+
+
 if sys.platform == "win32":
 
     def _lock(fd: int) -> None:

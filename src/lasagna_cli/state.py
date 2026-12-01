@@ -62,6 +62,11 @@ class RunState:
     waiting: tuple[Waiting, ...]
     last_seq: int
 
+    @property
+    def prefix(self) -> str:
+        """What the names of the phases of this run start with (before the id)."""
+        return self.parent[1] if self.parent else self.pipeline
+
 
 @dataclass
 class _Phase:

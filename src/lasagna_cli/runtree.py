@@ -1,12 +1,13 @@
 """A run together with its child runs, plus the I/O around the pure state."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from lasagna_cli.definition import DefinitionError, snapshot_project
 from lasagna_cli.eventlog import CorruptLogError, read_log
+from lasagna_cli.gitops import branch_exists
 from lasagna_cli.locking import FileLock
 from lasagna_cli.model import Project
 from lasagna_cli.runs import is_child_id, list_run_ids, run_lock_path, run_log_path
@@ -29,6 +30,16 @@ class RunTree:
     children: tuple["RunTree", ...]
     missing_children: tuple[str, ...]
     warnings: tuple[str, ...]
+    # "worktree_missing": the run began but its worktree or branch is not there;
+    # "stopped": no process drives it and no phase is running (it stopped
+    # between two phases); None otherwise (PROTOCOL section 9).
+    interrupted_run: str | None = None
+
+    def walk(self) -> Iterator["RunTree"]:
+        """This run and, depth first, every run below it."""
+        yield self
+        for child in self.children:
+            yield from child.walk()
 
 
 DefinitionLoader = Callable[[Path, str], AbstractContextManager[Project]]
@@ -66,10 +77,8 @@ def _pending_phases(
             f"cannot read definition {state.definition}; pending phases are not shown"
         )
         return [], warning
-    # A child run's phases are named after the parent phase (bug-fix/tdd/red).
-    prefix = state.parent[1] if state.parent else state.pipeline
     seen = {p.phase for p in state.phases}
-    names = (f"{prefix}/{p.id}" for p in definition.phases)
+    names = (f"{state.prefix}/{p.id}" for p in definition.phases)
     return [_pending_phase(n) for n in names if n not in seen], None
 
 
@@ -122,6 +131,13 @@ def load_run_tree(
             and p.mode != "manual"
             and p.child_run not in waiting_child
         )
+    interrupted_run = _interrupted_run(
+        root,
+        state,
+        status,
+        waiting_child,
+        FileLock.is_free(run_lock_path(root, run_id)),
+    )
     warnings = list(log.warnings)
     if definition_loader is not None:
         pending, warning = _pending_phases(root, state, definition_loader)
@@ -135,7 +151,27 @@ def load_run_tree(
         children=tuple(children),
         missing_children=tuple(missing),
         warnings=tuple(warnings),
+        interrupted_run=interrupted_run,
     )
+
+
+def _interrupted_run(
+    root: Path,
+    state: RunState,
+    status: str,
+    waiting_child: set[str],
+    lock_free: bool,
+) -> str | None:
+    """Why a run that nobody drives is unfinished (see `RunTree.interrupted_run`)."""
+    if state.status != "running" or status == "waiting" or not lock_free:
+        return None
+    if state.waiting or waiting_child:
+        return None
+    if not (root / state.worktree).exists() or not branch_exists(root, state.branch):
+        return "worktree_missing"
+    if not any(p.state == "running" for p in state.phases):
+        return "stopped"
+    return None
 
 
 def load_root_summaries(root: Path) -> list[RunTree]:

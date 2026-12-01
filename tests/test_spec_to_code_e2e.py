@@ -8,12 +8,10 @@ import yaml
 from conftest import FAKE_AGENT, git, invoke
 
 from lasagna_cli.eventlog import read_events
-from lasagna_cli.loader import load_project
 from lasagna_cli.project import templates_dir
 from lasagna_cli.runs import run_log_path
 from lasagna_cli.shell import to_bash_path
 from lasagna_cli.state import derive_state
-from lasagna_cli.support import unsupported_features
 
 ROOT = Path(__file__).parent.parent
 EXAMPLE = ROOT / "examples" / "pipelines" / "spec-to-code"
@@ -75,8 +73,6 @@ def test_spec_to_code_runs_end_to_end(
     setup(committed_project, tmp_path)
     monkeypatch.chdir(committed_project)
     assert invoke("validate").exit_code == 0
-    project = load_project(committed_project)
-    assert unsupported_features(project, "spec-to-code") == []
     base = git("rev-parse", "HEAD", cwd=committed_project)
 
     started = invoke("start", "spec-to-code")

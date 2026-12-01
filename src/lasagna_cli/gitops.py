@@ -7,9 +7,13 @@ the hook's repository, so every call in the package goes through `git_env()`.
 
 import functools
 import os
+import shutil
+import stat
 import subprocess
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 
 class GitError(Exception):
@@ -118,9 +122,42 @@ def add_worktree(root: Path, path: Path, branch: str, base: str) -> None:
     _raw(root, "worktree", "add", "-b", branch, str(path), base)
 
 
+def ensure_worktree(root: Path, path: Path, branch: str, base: str) -> None:
+    """Make sure `path` is a worktree on `branch`; create what is missing.
+
+    Idempotent. A directory removed by hand leaves a stale registration, which
+    is pruned first. A missing branch is created at `base`. A `path` that exists
+    but is not on `branch` is an error.
+    """
+    _raw(root, "worktree", "prune")
+    if path.exists():
+        current = _run(path, ("rev-parse", "--abbrev-ref", "HEAD"))
+        if current.returncode != 0 or current.stdout.strip() != branch:
+            raise GitError(f"{path} exists but is not a worktree on branch {branch}")
+        return
+    if branch_exists(root, branch):
+        _raw(root, "worktree", "add", str(path), branch)
+    else:
+        add_worktree(root, path, branch, base)
+
+
+def _make_writable(function, path, _error) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
 def remove_worktree(root: Path, path: Path) -> None:
-    """Remove a worktree, even with local changes. The branch stays."""
-    _raw(root, "worktree", "remove", "--force", str(path))
+    """Remove a worktree, even with local changes. The branch stays.
+
+    A directory that git does not know (a worktree that was never fully created)
+    is deleted as a plain directory.
+    """
+    try:
+        _raw(root, "worktree", "remove", "--force", str(path))
+    except GitError:
+        if path.exists():
+            shutil.rmtree(path, onerror=_make_writable)
+        _raw(root, "worktree", "prune")
 
 
 def commit_all(worktree: Path, message: str) -> str | None:
@@ -154,13 +191,44 @@ def snapshot_commit(worktree: Path) -> str | None:
     return commit_all(worktree, SNAPSHOT_MESSAGE)
 
 
-def restore_to(worktree: Path, sha: str) -> None:
+def reset_to(worktree: Path, sha: str) -> None:
     """Bring the worktree back to `sha`: tracked files reset, untracked removed.
 
     Ignored files (such as the `$LASAGNA_OUTPUT` files) stay: no `-x`.
     """
     _raw(worktree, "reset", "--hard", sha)
     _raw(worktree, "clean", "-fd")
+
+
+@dataclass(frozen=True)
+class MergeResult:
+    """`merged` (with the merge commit), `noop` (nothing to merge) or `conflict`."""
+
+    kind: Literal["merged", "noop", "conflict"]
+    sha: str | None = None
+    detail: str | None = None
+
+
+def abort_merge(worktree: Path) -> None:
+    """`git merge --abort`; errors are ignored (there may be nothing to abort)."""
+    _run(worktree, ("merge", "--abort"))
+
+
+def merge_branch(worktree: Path, branch: str, message: str) -> MergeResult:
+    """Merge `branch` into the branch checked out in `worktree`, with a merge commit.
+
+    A branch already contained in HEAD is a no-op. Any failing merge is aborted
+    and reported as a conflict with git's output, leaving the worktree clean.
+    """
+    contained = _run(worktree, ("merge-base", "--is-ancestor", branch, "HEAD"))
+    if contained.returncode == 0:
+        return MergeResult("noop")
+    result = _run(worktree, ("merge", "--no-ff", "--no-verify", "-m", message, branch))
+    if result.returncode != 0:
+        detail = (result.stdout + result.stderr).strip()
+        abort_merge(worktree)
+        return MergeResult("conflict", detail=detail)
+    return MergeResult("merged", sha=head_commit(worktree))
 
 
 def drop_snapshot(worktree: Path, base: str) -> None:
