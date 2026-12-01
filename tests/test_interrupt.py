@@ -112,11 +112,11 @@ def test_interrupt_between_phases_only_closes_the_run(
     real = engine_module.next_step
     calls = []
 
-    def flaky(pipeline, state):
+    def flaky(pipeline, state, prefix=None):
         calls.append(1)
         if len(calls) == 2:
             raise KeyboardInterrupt
-        return real(pipeline, state)
+        return real(pipeline, state, prefix)
 
     monkeypatch.setattr(engine_module, "next_step", flaky)
     result = drive_run(committed_project, "p")

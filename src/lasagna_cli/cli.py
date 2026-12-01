@@ -383,7 +383,7 @@ def _report(ctx: RunContext, code: int) -> None:
         state = derive_state(read_events(run_log_path(ctx.root, run_id)))
         typer.echo(f"Run {run_id}: waiting for a human")
         for wait in state.waiting:
-            phase = wait.phase.removeprefix(f"{ctx.pipeline.name}/")
+            phase = wait.phase.removeprefix(f"{ctx.prefix}/")
             if wait.for_ == "trigger":
                 options = "start|skip"
             elif wait.for_ == "loop":
@@ -396,7 +396,7 @@ def _report(ctx: RunContext, code: int) -> None:
             )
         for item in state.phases:
             if item.state == "running" and item.mode == "manual":
-                phase = item.phase.removeprefix(f"{ctx.pipeline.name}/")
+                phase = item.phase.removeprefix(f"{ctx.prefix}/")
                 has_command = "command" in ctx.pipeline.phase(phase).with_
                 verbs = "run|done|fail" if has_command else "done|fail"
                 typer.echo(
@@ -442,7 +442,7 @@ def _decide(root: Path, session: Session, phase_arg: str | None, value: str) -> 
     if state.status in ("done", "failed", "cancelled"):
         raise _fail(f"run '{ctx.run_id}' is {state.status}; nothing to decide")
     full = resolve_phase(load_run_tree(root, ctx.run_id), phase_arg)
-    phase_id = full.removeprefix(f"{ctx.pipeline.name}/")
+    phase_id = full.removeprefix(f"{ctx.prefix}/")
     waits = [w for w in state.waiting if w.phase == full]
     if not waits:
         raise _fail(f"phase '{phase_id}' is not waiting for a decision")
@@ -500,7 +500,7 @@ def _manual_command(args: list[str] | None, action) -> None:
 
 
 def _open_manual_phase(ctx: RunContext, state, given: str | None) -> str:
-    prefix = f"{ctx.pipeline.name}/"
+    prefix = f"{ctx.prefix}/"
     open_names = [
         p.phase for p in state.phases if p.state == "running" and p.mode == "manual"
     ]

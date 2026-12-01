@@ -48,6 +48,7 @@ def open_session(root: Path, run_id: str) -> Iterator[Session]:
     """Open a run to advance it: lock, writer, definition from the recorded commit."""
     with open_writer(root, run_id) as writer:
         first = read_events(writer.path)[0]
+        parent = first.get("parent")
         with snapshot_project(root, first["definition"]) as snapshot:
             ctx = RunContext(
                 root=root,
@@ -58,5 +59,17 @@ def open_session(root: Path, run_id: str) -> Iterator[Session]:
                 inputs=dict(first["inputs"]),
                 base_commit=first["base_commit"],
                 bind=dict(first.get("bind", {})),
+                prefix=parent["phase"] if parent else "",
+                parent=(parent["run"], parent["phase"]) if parent else None,
+                depth=_depth(root, parent),
             )
             yield Session(ctx, writer)
+
+
+def _depth(root: Path, parent: dict | None) -> int:
+    """Number of ancestors of a run, from the `parent` of its first event."""
+    depth = 0
+    while parent:
+        depth += 1
+        parent = read_events(run_log_path(root, parent["run"]))[0].get("parent")
+    return depth

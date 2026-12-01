@@ -58,7 +58,7 @@ def resolve_phase(tree: RunTree, given: str | None) -> str:
     """Full name of the phase; with `None`, the only phase that is waiting."""
     state = tree.state
     if given is not None:
-        full = given if "/" in given else f"{state.pipeline}/{given}"
+        full = given if "/" in given else f"{state.prefix}/{given}"
         if full not in {p.phase for p in state.phases}:
             raise RefError(f"unknown phase '{given}'")
         return full

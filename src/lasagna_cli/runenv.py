@@ -42,6 +42,17 @@ class RunContext:
     inputs: dict[str, str]
     base_commit: str
     bind: dict[str, str] = field(default_factory=dict)
+    # Phases are named `<prefix>/<id>`: the pipeline name in a root run, the full
+    # name of the parent phase in a child run (`bug-fix/tdd`).
+    prefix: str = ""
+    # (parent run id, full name of the parent phase) for a child run.
+    parent: tuple[str, str] | None = None
+    # 0 for a root run, plus 1 for each level of sub-pipeline.
+    depth: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.prefix:
+            self.prefix = self.pipeline.name
 
 
 Runner = Callable[..., int]
@@ -66,7 +77,7 @@ class RunEnv:
         return derive_state(read_events(self.writer.path))
 
     def full(self, phase_id: str) -> str:
-        return f"{self.ctx.pipeline.name}/{phase_id}"
+        return f"{self.ctx.prefix}/{phase_id}"
 
     def actor_name(self, phase: Phase) -> str | None:
         """The actor that runs the phase, after `--bind`."""
@@ -81,7 +92,7 @@ class RunEnv:
         return next((p for p in state.phases if p.phase == full), None)
 
     def done_outputs(self, state: RunState) -> dict[str, dict[str, str]]:
-        prefix = f"{self.ctx.pipeline.name}/"
+        prefix = f"{self.ctx.prefix}/"
         return {
             p.phase.removeprefix(prefix): dict(p.outputs)
             for p in state.phases

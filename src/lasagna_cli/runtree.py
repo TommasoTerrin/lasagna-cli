@@ -66,10 +66,8 @@ def _pending_phases(
             f"cannot read definition {state.definition}; pending phases are not shown"
         )
         return [], warning
-    # A child run's phases are named after the parent phase (bug-fix/tdd/red).
-    prefix = state.parent[1] if state.parent else state.pipeline
     seen = {p.phase for p in state.phases}
-    names = (f"{prefix}/{p.id}" for p in definition.phases)
+    names = (f"{state.prefix}/{p.id}" for p in definition.phases)
     return [_pending_phase(n) for n in names if n not in seen], None
 
 

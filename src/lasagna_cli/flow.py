@@ -44,8 +44,11 @@ def _chosen_route(phase: PhaseState | None) -> str | None:
     return values[-1] if values else None
 
 
-def next_step(pipeline: Pipeline, state: RunState) -> Step:
+def next_step(pipeline: Pipeline, state: RunState, prefix: str | None = None) -> Step:
     """What to do next, given the pipeline and the state derived from the log.
+
+    `prefix` is what the phase names start with (the pipeline name by default;
+    the full name of the parent phase in a child run).
 
     Pruning comes first, then pending route decisions, then the next phase to
     run. A running phase (or one waiting for its trigger) is returned as
@@ -53,9 +56,10 @@ def next_step(pipeline: Pipeline, state: RunState) -> Step:
     asks after a failed phase.
     """
     by_name = {p.phase: p for p in state.phases}
+    head = prefix or pipeline.name
 
     def of(phase_id: str) -> PhaseState | None:
-        return by_name.get(f"{pipeline.name}/{phase_id}")
+        return by_name.get(f"{head}/{phase_id}")
 
     def status(phase_id: str) -> str:
         found = of(phase_id)

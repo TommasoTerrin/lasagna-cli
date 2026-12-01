@@ -82,7 +82,7 @@ class Engine:
         while True:
             self._current = None
             state = self.run.state()
-            step = next_step(self.ctx.pipeline, state)
+            step = next_step(self.ctx.pipeline, state, self.ctx.prefix)
             if isinstance(step, Finish):
                 self._finish(state)
                 return EXIT_OK
