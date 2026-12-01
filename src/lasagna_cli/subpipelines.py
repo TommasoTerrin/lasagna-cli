@@ -15,7 +15,7 @@ from lasagna_cli.model import Phase
 from lasagna_cli.runenv import EXIT_OK, EXIT_WAITING, EngineError, RunContext, RunEnv
 from lasagna_cli.runs import run_log_path
 from lasagna_cli.runstart import begin_run
-from lasagna_cli.state import PhaseState, RunState, derive_state
+from lasagna_cli.state import RunState, derive_state
 
 # Drives a child run with a nested engine and returns the exit code of `drive()`.
 DriveChild = Callable[[RunContext, EventWriter], int]
@@ -116,8 +116,22 @@ class ChildRuns:
         return ChildHandle(child_ctx, EventWriter(path, child_id, lock))
 
 
+@dataclass(frozen=True)
+class Merged:
+    """A child run that is done and whose branch is merged into the parent's."""
+
+    outputs: dict[str, str]
+    child: RunState
+    sha: str | None  # the merge commit; None when the merge changed nothing
+
+
 class SubPipelines:
-    """Runs a sub-pipeline phase: start or re-enter its child, merge, complete."""
+    """Runs a sub-pipeline phase: start or re-enter its child, merge, complete.
+
+    One iteration is a child run: `iterate` drives it and merges its branch as
+    soon as it is done (PROTOCOL section 8). `complete` then records the end of
+    the phase. A phase without `loop` is a single iteration.
+    """
 
     def __init__(self, run: RunEnv, locks: LockSet, drive_child: DriveChild) -> None:
         self.run = run
@@ -125,45 +139,41 @@ class SubPipelines:
         self.children = ChildRuns(run, locks)
         self.drive_child = drive_child
 
-    def run_phase(
-        self, phase: Phase, inputs: Mapping[str, str], iteration: int
-    ) -> int | None:
-        """Start the phase: `phase_started`, then the child run, then the result."""
+    def iterate(
+        self,
+        phase: Phase,
+        inputs: Mapping[str, str],
+        iteration: int,
+        *,
+        reenter: bool,
+    ) -> Merged | int:
+        """Run (or go on with) the child of `iteration`; `Merged` or an exit code.
+
+        A fresh iteration records `phase_started` first. With `reenter` the
+        phase is already running and its child is opened again: it is driven on,
+        merged if it is done, or the parent phase fails with it if it ended badly.
+        """
         run = self.run
         child_id = child_run_id(run.ctx.run_id, phase.id, iteration)
-        run.writer.append(
-            "phase_started",
-            phase=run.full(phase.id),
-            pipeline=phase.pipeline,
-            mode="pipeline",
-            iteration=iteration,
-            inputs=dict(inputs),
-            child_run=child_id,
-        )
+        if not reenter:
+            run.writer.append(
+                "phase_started",
+                phase=run.full(phase.id),
+                pipeline=phase.pipeline,
+                mode="pipeline",
+                iteration=iteration,
+                inputs=dict(inputs),
+                child_run=child_id,
+            )
         held = self.locks.holds(child_id)
         try:
-            handle = self.children.start(phase, dict(inputs), iteration)
-            return self._drive(phase, handle)
-        finally:
-            if not held:
-                self.locks.release(child_id)
-
-    def reenter(self, phase: Phase, existing: PhaseState) -> int | None:
-        """The phase is running: go on with its child run."""
-        run = self.run
-        child_id = existing.child_run
-        assert child_id is not None
-        held = self.locks.holds(child_id)
-        try:
-            if not run_log_path(run.ctx.root, child_id).exists():
-                handle = self.children.start(
-                    phase, dict(existing.inputs), existing.iteration or 1
-                )
+            if not (reenter and run_log_path(run.ctx.root, child_id).exists()):
+                handle = self.children.start(phase, dict(inputs), iteration)
                 return self._drive(phase, handle)
             handle = self.children.reopen(phase, child_id)
             state = derive_state(read_events(handle.writer.path))
             if state.status == "done":
-                return self._finish(phase, state)
+                return self._merge(phase, state)
             if state.status in ("failed", "cancelled"):
                 return self._child_ended(phase, state)
             return self._drive(phase, handle)
@@ -171,19 +181,19 @@ class SubPipelines:
             if not held:
                 self.locks.release(child_id)
 
-    def _drive(self, phase: Phase, handle: ChildHandle) -> int | None:
-        """Drive the child and turn its exit code into the result of the phase."""
+    def _drive(self, phase: Phase, handle: ChildHandle) -> Merged | int:
+        """Drive the child and turn its exit code into the result of the iteration."""
         code = self.drive_child(handle.ctx, handle.writer)
         state = derive_state(read_events(handle.writer.path))
         if code == EXIT_OK:
-            return self._finish(phase, state)
+            return self._merge(phase, state)
         if code == EXIT_WAITING:
             return code
         if code == 1:
             return self._child_ended(phase, state)
         raise KeyboardInterrupt
 
-    def _child_ended(self, phase: Phase, child: RunState) -> int | None:
+    def _child_ended(self, phase: Phase, child: RunState) -> int:
         """The child run failed or was cancelled: the parent phase fails with it.
 
         A child closed by Ctrl+C (`interrupted`) makes the parent phase
@@ -197,8 +207,12 @@ class SubPipelines:
         )
         return self.run.fail(phase.id, "child_failed", f"{child.run_id}: {where}")
 
-    def _finish(self, phase: Phase, child: RunState) -> int | None:
-        """Check the outputs, merge the child's branch, record `phase_completed`."""
+    def _merge(self, phase: Phase, child: RunState) -> Merged | int:
+        """Check the outputs and merge the child's branch into the parent's.
+
+        A merge that is already in the branch (a retry after an interruption)
+        changes nothing. The worktree of the child goes away; the branch stays.
+        """
         run = self.run
         ctx = run.ctx
         assert phase.pipeline is not None
@@ -214,11 +228,31 @@ class SubPipelines:
         if merged.kind == "conflict":
             return run.fail(phase.id, "merge_conflict", merged.detail)
         remove_worktree(ctx.root, ctx.root / child.worktree)
+        return Merged(dict(child.outputs), child, merged.sha)
+
+    def complete(self, phase: Phase, merged: Merged) -> None:
+        """Record `phase_completed` with the outputs of the last child run.
+
+        `commit` is the merge commit; when the merge was already in the branch it
+        is HEAD if that moved since the child started, else null.
+        """
+        run = self.run
+        full = run.full(phase.id)
+        commit = merged.sha
+        if commit is None:
+            head = head_commit(run.ctx.worktree)
+            commit = head if head != merged.child.base_commit else None
         run.writer.append(
             "phase_completed",
             phase=full,
-            outputs=dict(child.outputs),
-            commit=merged.sha,
-            duration_ms=run.since_started(full),
+            outputs=merged.outputs,
+            commit=commit,
+            duration_ms=run.since_started(full, first=True),
         )
-        return None
+
+    def merged_child(self, phase: Phase, iteration: int) -> Merged:
+        """The child of an iteration whose merge is already in the branch."""
+        run = self.run
+        child_id = child_run_id(run.ctx.run_id, phase.id, iteration)
+        child = derive_state(read_events(run_log_path(run.ctx.root, child_id)))
+        return Merged(dict(child.outputs), child, None)
