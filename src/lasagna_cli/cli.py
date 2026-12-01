@@ -674,7 +674,7 @@ def clean(
         raise _fail(str(error)) from None
     except RunBusyError:
         raise _fail("run is being advanced by another command") from None
-    except (CorruptLogError, GitError) as error:
+    except (CorruptLogError, GitError, OSError) as error:
         raise _fail(str(error)) from None
     if not removed:
         typer.echo(f"Worktree of {run_id} is already removed")

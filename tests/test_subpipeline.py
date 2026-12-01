@@ -9,7 +9,9 @@ from conftest import (
     machine_pipeline,
     write_pipeline,
 )
+from conftest import invoke as lasagna
 
+import lasagna_cli.subpipelines as subpipelines_module
 from lasagna_cli.engine import Engine
 from lasagna_cli.eventlog import read_events
 from lasagna_cli.gitops import GitError, branch_exists, run_git
@@ -116,6 +118,43 @@ def test_the_worktree_of_a_merged_child_is_removed_and_its_branch_stays(
     assert not (root / child["worktree"]).exists()
     assert branch_exists(root, child["branch"])
     assert FileLock.is_free(run_lock_path(root, "p_01.s.1"))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [GitError("git worktree remove failed: file in use"), PermissionError("in use")],
+    ids=["git-error", "os-error"],
+)
+def test_a_worktree_that_cannot_be_removed_after_the_merge_is_only_a_warning(
+    committed_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    root = committed_project
+    setup(root, [sub_phase("s", "sub")], [machine("make", "echo m > m.txt")])
+
+    def locked(root: Path, path: Path) -> None:
+        raise error
+
+    monkeypatch.setattr(subpipelines_module, "remove_worktree", locked)
+    result = drive_run(root, "p")
+    assert result.code == 0, result.events
+    done = next(e for e in result.events if e["event"] == "phase_completed")
+    assert done["phase"] == "p/s" and done["commit"]
+    assert (result.worktree / "m.txt").is_file()
+    warning = capsys.readouterr().err
+    assert "warning" in warning and "p_01.s.1" in warning
+    assert "lasagna clean" in warning
+    child = events_of(root, "p_01.s.1")[0]
+    assert (root / child["worktree"]).exists()  # left for `lasagna clean`
+
+    monkeypatch.undo()
+    monkeypatch.chdir(root)
+    cleaned = lasagna("clean", "p_01")
+    assert cleaned.exit_code == 0, cleaned.output
+    assert not (root / child["worktree"]).exists()
+    assert branch_exists(root, child["branch"])
 
 
 def test_the_child_phases_carry_the_prefix_in_the_environment(

@@ -4,11 +4,12 @@ A phase with `pipeline:` starts a child run with its own log and worktree; its
 branch is merged into the parent's when it is done.
 """
 
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from lasagna_cli.eventlog import EventWriter, read_events
-from lasagna_cli.gitops import head_commit, merge_branch, remove_worktree
+from lasagna_cli.gitops import GitError, head_commit, merge_branch, remove_worktree
 from lasagna_cli.ids import child_run_id
 from lasagna_cli.locking import LockSet
 from lasagna_cli.model import Phase
@@ -227,7 +228,17 @@ class SubPipelines:
         )
         if merged.kind == "conflict":
             return run.fail(phase.id, "merge_conflict", merged.detail)
-        remove_worktree(ctx.root, ctx.root / child.worktree)
+        try:
+            remove_worktree(ctx.root, ctx.root / child.worktree)
+        except (GitError, OSError) as error:
+            # The merge is done: a locked file (an editor, an antivirus on Windows)
+            # must not fail the phase. `lasagna clean` removes the worktree later.
+            root_run = child.run_id.split(".")[0]
+            print(
+                f"warning: {child.run_id} is merged but its worktree could not be "
+                f"removed ({error}); lasagna clean {root_run} will remove it",
+                file=sys.stderr,
+            )
         return Merged(dict(child.outputs), child, merged.sha)
 
     def complete(self, phase: Phase, merged: Merged) -> None:
