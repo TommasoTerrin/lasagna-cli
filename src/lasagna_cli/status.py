@@ -48,6 +48,7 @@ def _run_dict(tree: RunTree) -> dict:
             {"phase": w.phase, "for": w.for_, "by": w.by} for w in state.waiting
         ],
         "interrupted": list(tree.interrupted),
+        "interrupted_run": tree.interrupted_run,
         "warnings": list(tree.warnings),
         "phases": [_phase_dict(p) for p in state.phases],
         "children": [_run_dict(c) for c in tree.children],
@@ -101,6 +102,12 @@ def render_text(tree: RunTree) -> str:
         f"  interrupted: {phase} (run lasagna resume {root})"
         for phase in tree.interrupted
     ]
+    if tree.interrupted_run is not None:
+        why = {
+            "worktree_missing": "worktree not created",
+            "stopped": "stopped between phases",
+        }[tree.interrupted_run]
+        lines.append(f"  interrupted: run ({why}) (run lasagna resume {root})")
     lines += [f"  warning: {text}" for text in tree.warnings]
     for child in tree.children:
         lines += ["  " + line for line in render_text(child).splitlines()]

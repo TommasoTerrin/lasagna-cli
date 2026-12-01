@@ -174,19 +174,21 @@ def test_start_exits_130_when_interrupted_and_releases_the_lock(
     assert "failed" in status.output
 
 
-def test_start_interrupted_before_the_run_exists_writes_no_log(
+def test_start_interrupted_while_creating_the_worktree_leaves_only_run_started(
     committed_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     setup(committed_project, machine("a"))
-    import lasagna_cli.cli as cli_module
+    import lasagna_cli.runstart as runstart_module
 
-    monkeypatch.setattr(cli_module, "add_worktree", raise_interrupt)
+    monkeypatch.setattr(runstart_module, "ensure_worktree", raise_interrupt)
     monkeypatch.chdir(committed_project)
     result = invoke("start", "p")
     assert result.exit_code == 130, result.output
     assert "interrupted" in result.output
-    assert not run_log_path(committed_project, "p_01").exists()
+    events = read_events(run_log_path(committed_project, "p_01"))
+    assert [e["event"] for e in events] == ["run_started"]
     assert FileLock.is_free(run_lock_path(committed_project, "p_01"))
+    assert "worktree not created" in invoke("status", "p_01").output
 
 
 def test_phase_done_interrupted_exits_130(

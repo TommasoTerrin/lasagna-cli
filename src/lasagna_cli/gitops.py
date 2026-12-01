@@ -7,6 +7,8 @@ the hook's repository, so every call in the package goes through `git_env()`.
 
 import functools
 import os
+import shutil
+import stat
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -118,9 +120,42 @@ def add_worktree(root: Path, path: Path, branch: str, base: str) -> None:
     _raw(root, "worktree", "add", "-b", branch, str(path), base)
 
 
+def ensure_worktree(root: Path, path: Path, branch: str, base: str) -> None:
+    """Make sure `path` is a worktree on `branch`; create what is missing.
+
+    Idempotent. A directory removed by hand leaves a stale registration, which
+    is pruned first. A missing branch is created at `base`. A `path` that exists
+    but is not on `branch` is an error.
+    """
+    _raw(root, "worktree", "prune")
+    if path.exists():
+        current = _run(path, ("rev-parse", "--abbrev-ref", "HEAD"))
+        if current.returncode != 0 or current.stdout.strip() != branch:
+            raise GitError(f"{path} exists but is not a worktree on branch {branch}")
+        return
+    if branch_exists(root, branch):
+        _raw(root, "worktree", "add", str(path), branch)
+    else:
+        add_worktree(root, path, branch, base)
+
+
+def _make_writable(function, path, _error) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
 def remove_worktree(root: Path, path: Path) -> None:
-    """Remove a worktree, even with local changes. The branch stays."""
-    _raw(root, "worktree", "remove", "--force", str(path))
+    """Remove a worktree, even with local changes. The branch stays.
+
+    A directory that git does not know (a worktree that was never fully created)
+    is deleted as a plain directory.
+    """
+    try:
+        _raw(root, "worktree", "remove", "--force", str(path))
+    except GitError:
+        if path.exists():
+            shutil.rmtree(path, onerror=_make_writable)
+        _raw(root, "worktree", "prune")
 
 
 def commit_all(worktree: Path, message: str) -> str | None:

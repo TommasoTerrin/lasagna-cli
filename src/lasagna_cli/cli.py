@@ -3,7 +3,7 @@
 import functools
 import re
 from collections.abc import Callable
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -12,10 +12,9 @@ from lasagna_cli import __version__
 from lasagna_cli.bind import BindError, check_bind, parse_bind
 from lasagna_cli.definition import DefinitionError, snapshot_project
 from lasagna_cli.engine import Engine, RunContext
-from lasagna_cli.eventlog import CorruptLogError, EventWriter, read_events
+from lasagna_cli.eventlog import CorruptLogError, read_events
 from lasagna_cli.gitops import (
     GitError,
-    add_worktree,
     has_identity,
     head_commit,
     lasagna_changes,
@@ -33,6 +32,7 @@ from lasagna_cli.refs import (
     split_run_phase,
 )
 from lasagna_cli.runs import run_lock_path, run_log_path
+from lasagna_cli.runstart import begin_run
 from lasagna_cli.runtree import load_root_summaries, load_run_tree
 from lasagna_cli.scaffold import init_project
 from lasagna_cli.session import RunBusyError, Session, open_session, open_writer
@@ -331,23 +331,18 @@ def _start_from_snapshot(
             chosen = next_run_id(root, pipeline, config.branch_prefix)
         run_lock = FileLock(run_lock_path(root, chosen))
         run_lock.acquire()
-        relative = PurePosixPath(config.worktrees_dir.replace("\\", "/")) / chosen
-        worktree = root / relative
-        branch = f"{config.branch_prefix}{chosen}"
-        add_worktree(root, worktree, branch, commit)
-        writer = EventWriter(run_log_path(root, chosen), chosen, run_lock)
-        extra: dict[str, object] = {"bind": bind} if bind else {}
-        writer.append(
-            "run_started",
+        writer, worktree, branch = begin_run(
+            root,
+            snapshot,
+            run_id=chosen,
             pipeline=pipeline,
             by=starter,
             inputs=values,
             parent=None,
-            worktree=relative.as_posix(),
-            branch=branch,
             base_commit=commit,
             definition=commit,
-            **extra,
+            bind=bind,
+            lock=run_lock,
         )
     except BaseException:
         if run_lock is not None:
