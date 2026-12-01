@@ -27,22 +27,31 @@ from lasagna_cli.resolve import UnresolvedError, resolve_text
 from lasagna_cli.runenv import EXIT_WAITING, EngineError, RunEnv
 from lasagna_cli.runner import TimedOut, parse_duration
 from lasagna_cli.state import PhaseState, RunState
+from lasagna_cli.subpipelines import SubPipelines
 
 
 class PhaseExecutor:
     """Runs the machine, agent and human phases of the pipeline."""
 
-    def __init__(self, run: RunEnv, deciders: Deciders | None = None) -> None:
+    def __init__(
+        self,
+        run: RunEnv,
+        deciders: Deciders | None = None,
+        subs: SubPipelines | None = None,
+    ) -> None:
         self.run = run
         self.deciders = deciders or Deciders(run)
+        self.subs = subs
 
     def execute(self, phase_id: str, state: RunState) -> int | None:
         run = self.run
         ctx = run.ctx
         phase = ctx.pipeline.phase(phase_id)
+        if phase.pipeline is not None:
+            return self._execute_pipeline(phase, state)
         actor = run.actor(phase)
-        if phase.pipeline is not None or actor is None:
-            raise EngineError(f"phase '{phase_id}': sub-pipelines do not run yet")
+        if actor is None:
+            raise EngineError(f"phase '{phase_id}' has no actor")
         existing = run.phase_state(state, phase_id)
         if (
             phase.loop is not None
@@ -64,17 +73,56 @@ class PhaseExecutor:
             run.writer.append("phase_skipped", phase=full, reason="trigger")
             return None
 
+        inputs, failed = self._resolve_inputs(phase, state)
+        if inputs is None:
+            return failed
+
+        if actor.type == "human":
+            return self.open_manual(phase, full, inputs, state)
+        return self._run_iterations(phase, actor, inputs, state, 1)
+
+    def _resolve_inputs(
+        self, phase: Phase, state: RunState
+    ) -> tuple[dict[str, str] | None, int | None]:
+        """(inputs, None), or (None, exit code) when an input cannot be resolved."""
+        run = self.run
         inputs: dict[str, str] = {}
         scope = run.scope(state)
         for name, text in phase.inputs.items():
             try:
                 inputs[name] = resolve_text(text, scope)
             except UnresolvedError as error:
-                return run.fail(phase_id, "missing_input", f"{name}: {error}")
+                return None, run.fail(phase.id, "missing_input", f"{name}: {error}")
+        return inputs, None
 
-        if actor.type == "human":
-            return self.open_manual(phase, full, inputs, state)
-        return self._run_iterations(phase, actor, inputs, state, 1)
+    # -- sub-pipeline phases -----------------------------------------------
+
+    def _execute_pipeline(self, phase: Phase, state: RunState) -> int | None:
+        """A phase that runs another pipeline as a child run (PROTOCOL section 8)."""
+        run = self.run
+        if self.subs is None:
+            raise EngineError(f"phase '{phase.id}': sub-pipelines are not available")
+        existing = run.phase_state(state, phase.id)
+        if existing is not None and existing.state == "running":
+            if existing.mode != "pipeline":
+                raise EngineError(f"phase '{phase.id}' is already running")
+            return self.subs.reenter(phase, existing)
+        if phase.loop is not None:
+            raise EngineError(
+                f"phase '{phase.id}': loop on a sub-pipeline is not ready"
+            )
+        decision, stop = self.deciders.trigger(phase, state, existing)
+        if stop is not None:
+            return stop
+        if decision == "skip":
+            run.writer.append(
+                "phase_skipped", phase=run.full(phase.id), reason="trigger"
+            )
+            return None
+        inputs, failed = self._resolve_inputs(phase, state)
+        if inputs is None:
+            return failed
+        return self.subs.run_phase(phase, inputs, 1)
 
     # -- machine and agent phases, with or without `loop` ------------------
 

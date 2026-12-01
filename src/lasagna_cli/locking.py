@@ -106,6 +106,15 @@ class LockSet:
         """Register a lock that was taken elsewhere; `release_all` releases it too."""
         self._locks[run_id] = lock
 
+    def holds(self, run_id: str) -> bool:
+        return run_id in self._locks
+
+    def release(self, run_id: str) -> None:
+        """Release the lock of one run, if the set holds it."""
+        lock = self._locks.pop(run_id, None)
+        if lock is not None:
+            lock.release()
+
     def release_all(self) -> None:
         """Release every lock of the set, last taken first."""
         while self._locks:

@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 from lasagna_cli.deciders import Deciders
 from lasagna_cli.eventlog import EventWriter
 from lasagna_cli.flow import DecideRoute, Execute, Finish, Prune, next_step
+from lasagna_cli.locking import LockSet
 from lasagna_cli.manual import ManualPhases
 from lasagna_cli.phases import PhaseExecutor
 from lasagna_cli.resolve import UnresolvedError, resolve_text
@@ -30,6 +31,7 @@ from lasagna_cli.runenv import (
 )
 from lasagna_cli.runner import Interrupted, run_shell
 from lasagna_cli.state import RunState
+from lasagna_cli.subpipelines import SubPipelines
 
 __all__ = [
     "EXIT_FAILED",
@@ -53,16 +55,30 @@ class Engine:
         *,
         runner: Runner = run_shell,
         platform: str = sys.platform,
+        locks: LockSet | None = None,
     ) -> None:
         self.ctx = ctx
         self.writer = writer
         self.runner = runner
         self.platform = platform
+        self.locks = locks or LockSet(ctx.root)
         self.run = RunEnv(ctx, writer, runner, platform)
         self.deciders = Deciders(self.run)
-        self.executor = PhaseExecutor(self.run, self.deciders)
+        self.subs = SubPipelines(self.run, self.locks, self._drive_child)
+        self.executor = PhaseExecutor(self.run, self.deciders, self.subs)
         self.manual = ManualPhases(self.run, self.executor)
         self._current: str | None = None
+
+    def _drive_child(self, ctx: RunContext, writer: EventWriter) -> int:
+        """Drive a child run with a nested engine that shares the lock set."""
+        child = Engine(
+            ctx,
+            writer,
+            runner=self.runner,
+            platform=self.platform,
+            locks=self.locks,
+        )
+        return child.drive()
 
     # -- main loop ---------------------------------------------------------
 
