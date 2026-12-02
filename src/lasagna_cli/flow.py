@@ -52,8 +52,10 @@ def next_step(pipeline: Pipeline, state: RunState, prefix: str | None = None) ->
 
     Pruning comes first, then pending route decisions, then the next phase to
     run. A running phase (or one waiting for its trigger) is returned as
-    `Execute` again: the engine decides what to do with it. The engine never
-    asks after a failed phase.
+    `Execute` again: the engine decides what to do with it. A failed phase of a
+    run that is not `failed` (it was resumed) is run again, or counts as `done`
+    when it had completed and only its route failed. A `failed` run raises: the
+    engine never asks.
     """
     by_name = {p.phase: p for p in state.phases}
     head = prefix or pipeline.name
@@ -63,14 +65,17 @@ def next_step(pipeline: Pipeline, state: RunState, prefix: str | None = None) ->
 
     def status(phase_id: str) -> str:
         found = of(phase_id)
-        return found.state if found else "pending"
+        if found is None:
+            return "pending"
+        return "done" if found.state == "failed" and found.completed else found.state
 
     ids = [p.id for p in pipeline.phases]
-    if any(status(i) == "failed" for i in ids):
+    failed = [i for i in ids if (f := of(i)) is not None and f.state == "failed"]
+    if failed and state.status == "failed":
         raise ValueError("a failed phase blocks the run")
 
     for phase_id in ids:
-        if status(phase_id) in ("running", "waiting"):
+        if status(phase_id) in ("running", "waiting", "failed"):
             return Execute(phase_id)
 
     prune: list[str] = []
