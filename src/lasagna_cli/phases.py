@@ -115,6 +115,8 @@ class PhaseExecutor:
                 return EXIT_WAITING  # the human decision of a loop is pending
             if existing.state == "running":
                 return self._resume_pipeline(phase, existing, state)
+            if existing.state == "failed" and existing.child_run is not None:
+                return self._retry_pipeline(phase, existing, state)
         elif existing is not None and existing.state == "running":
             raise EngineError(f"phase '{phase.id}' is already running")
         decision, stop = self.deciders.trigger(phase, state, existing)
@@ -131,13 +133,21 @@ class PhaseExecutor:
         return self._pipeline_iterations(phase, inputs, 1, reenter=False)
 
     def _pipeline_iterations(
-        self, phase: Phase, inputs: dict[str, str], iteration: int, *, reenter: bool
+        self,
+        phase: Phase,
+        inputs: dict[str, str],
+        iteration: int,
+        *,
+        reenter: bool,
+        retry: bool = False,
     ) -> int | None:
         """Iteration after iteration, each child merged before its decision."""
         assert self.subs is not None
         while True:
-            merged = self.subs.iterate(phase, inputs, iteration, reenter=reenter)
-            reenter = False
+            merged = self.subs.iterate(
+                phase, inputs, iteration, reenter=reenter, retry=retry
+            )
+            reenter = retry = False
             if isinstance(merged, int):
                 return merged
             if phase.loop is None:
@@ -168,8 +178,34 @@ class PhaseExecutor:
             return True, self.run.fail(phase.id, "max_iterations", detail)
         return False, None
 
-    def _resume_pipeline(
+    def _retry_pipeline(
         self, phase: Phase, existing: PhaseState, state: RunState
+    ) -> int | None:
+        """A resumed run: the failed phase starts again with the same child.
+
+        The new `phase_started` has the same `child_run` and iteration; a child
+        that failed or was interrupted is resumed, one that is done is only
+        merged (PROTOCOL section 8).
+        """
+        run = self.run
+        run.writer.append(
+            "phase_started",
+            phase=run.full(phase.id),
+            pipeline=phase.pipeline,
+            mode="pipeline",
+            iteration=existing.iteration,
+            inputs=dict(existing.inputs),
+            child_run=existing.child_run,
+        )
+        return self._resume_pipeline(phase, existing, state, retry=True)
+
+    def _resume_pipeline(
+        self,
+        phase: Phase,
+        existing: PhaseState,
+        state: RunState,
+        *,
+        retry: bool = False,
     ) -> int | None:
         """The phase is running: go on from its last iteration (PROTOCOL section 8)."""
         assert self.subs is not None
@@ -188,7 +224,9 @@ class PhaseExecutor:
             return self._pipeline_iterations(
                 phase, inputs, iteration + 1, reenter=False
             )
-        return self._pipeline_iterations(phase, inputs, iteration, reenter=True)
+        return self._pipeline_iterations(
+            phase, inputs, iteration, reenter=True, retry=retry
+        )
 
     # -- machine and agent phases, with or without `loop` ------------------
 

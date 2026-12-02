@@ -616,6 +616,20 @@ def _lock_tree(root: Path, locks: LockSet, run_id: str) -> list[EventWriter]:
     return writers
 
 
+def _check_resumable(run_id: str, status: str) -> None:
+    """Exit 2 unless the run is `failed` or `running` (interrupted)."""
+    if status in ("done", "cancelled"):
+        raise _fail(
+            f"run '{run_id}' is {status}; "
+            "only a failed or interrupted run can be resumed"
+        )
+    if status == "waiting":
+        raise _fail(
+            f"run '{run_id}' is waiting for a human; "
+            "use lasagna decide or lasagna phase"
+        )
+
+
 def _resumable(root: Path) -> Callable:
     """A root run that failed, or that is `running` with nobody driving it."""
 
@@ -641,19 +655,12 @@ def resume(
     try:
         run_id = resolve_run(root, run, _resumable(root), "resumable")
         _refuse_child(root, run_id, "resume")
-        status = load_run_tree(root, run_id, definition_loader=None).status
-        if status in ("done", "cancelled"):
-            raise _fail(
-                f"run '{run_id}' is {status}; "
-                "only a failed or interrupted run can be resumed"
-            )
-        if status == "waiting":
-            raise _fail(
-                f"run '{run_id}' is waiting for a human; "
-                "use lasagna decide or lasagna phase"
-            )
+        tree = load_run_tree(root, run_id, definition_loader=None)
+        _check_resumable(run_id, tree.status)
         with LockSet(root) as locks, open_chain(root, run_id, locks) as chain:
             session = chain[0]
+            # Again, now that the lock is ours: the run may have moved on.
+            _check_resumable(run_id, session.state().status)
             prepare_run(root, session.ctx, session.writer)
             with _engine_errors(run_id):
                 code = Engine(session.ctx, session.writer, locks=locks).drive()

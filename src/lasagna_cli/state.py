@@ -160,8 +160,10 @@ def derive_state(events: list[dict]) -> RunState:
             current.reason = None
             current.detail = None
             current.completed = False
-            if event["iteration"] == 1:
+            if event["iteration"] == 1 and event["mode"] != "pipeline":
                 # A new attempt: the loop decisions of the earlier one are void.
+                # (A sub-pipeline phase is retried at its interrupted iteration,
+                # with its child, so what it decided stays.)
                 current.decisions = [d for d in current.decisions if d.kind != "loop"]
         elif kind == "phase_completed":
             current = phase(event["phase"])

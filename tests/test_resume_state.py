@@ -140,3 +140,18 @@ def test_loop_decisions_of_a_failed_attempt_go_when_iteration_1_starts() -> None
 def test_loop_decisions_stay_across_iteration_2_of_the_same_attempt() -> None:
     run = state(started(1), decision("loop", "continue"), started(2))
     assert [d.kind for d in phase_of(run, "p/a").decisions] == ["loop"]
+
+
+def test_loop_decisions_stay_when_a_sub_pipeline_phase_is_retried() -> None:
+    """A retried sub-pipeline phase reuses its child and its iteration."""
+    fields = {"phase": "p/a", "pipeline": "sub", "mode": "pipeline", "inputs": {}}
+    start = ("phase_started", {**fields, "iteration": 1, "child_run": "p_01.a.1"})
+    run = state(
+        start,
+        decision("loop", "continue"),
+        failed("interrupted"),
+        run_failed(),
+        resumed(),
+        start,
+    )
+    assert [d.kind for d in phase_of(run, "p/a").decisions] == ["loop"]
