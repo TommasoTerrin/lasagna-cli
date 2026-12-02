@@ -174,15 +174,25 @@ class RunEnv:
             drop=local_git_env_vars(),
         )
 
-    def since_started(self, full: str, *, first: bool = False) -> int:
-        """Milliseconds since the phase started (its first start when `first`)."""
+    def started_event(self, full: str, *, first: bool = False) -> dict:
+        """The latest `phase_started` of the phase.
+
+        With `first`, the start of the current attempt: the latest one with
+        `iteration` 1 (a resumed phase starts again at iteration 1).
+        """
         started = [
             e
             for e in read_events(self.writer.path)
             if e["event"] == "phase_started" and e["phase"] == full
         ]
+        if first:
+            started = [e for e in started if e["iteration"] == 1] or started
+        return started[-1]
+
+    def since_started(self, full: str, *, first: bool = False) -> int:
+        """Milliseconds since the phase started (see `started_event`)."""
         begin = datetime.fromisoformat(
-            started[0 if first else -1]["ts"].replace("Z", "+00:00")
+            self.started_event(full, first=first)["ts"].replace("Z", "+00:00")
         )
         return max(0, int((utc_now() - begin).total_seconds() * 1000))
 

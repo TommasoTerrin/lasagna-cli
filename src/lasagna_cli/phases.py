@@ -58,7 +58,9 @@ class PhaseExecutor:
             and existing is not None
             and existing.iteration is not None
             and existing.mode != "manual"
+            and existing.state in ("running", "waiting")
         ):
+            # A failed phase (a resumed run) starts again at iteration 1 below.
             return self._resume_loop(phase, actor, existing, state)
         if existing is not None and existing.state == "running":
             if existing.mode == "manual":
