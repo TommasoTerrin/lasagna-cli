@@ -2,7 +2,8 @@
 
 import functools
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -11,7 +12,7 @@ import typer
 from lasagna_cli import __version__
 from lasagna_cli.bind import BindError, check_bind, parse_bind
 from lasagna_cli.definition import DefinitionError, snapshot_project
-from lasagna_cli.engine import Engine, RunContext
+from lasagna_cli.engine import Engine, EngineError, RunContext
 from lasagna_cli.eventlog import CorruptLogError, EventWriter, read_events
 from lasagna_cli.gitops import (
     GitError,
@@ -32,6 +33,7 @@ from lasagna_cli.refs import (
     root_run_of,
     split_run_phase,
 )
+from lasagna_cli.resume import prepare_run
 from lasagna_cli.runs import is_child_id, run_lock_path, run_log_path
 from lasagna_cli.runstart import begin_run
 from lasagna_cli.runtree import load_root_summaries, load_run_tree
@@ -110,6 +112,19 @@ def interruptible(func: Callable) -> Callable:
 def _fail(message: str) -> typer.Exit:
     typer.echo(message, err=True)
     return typer.Exit(EXIT_USAGE)
+
+
+@contextmanager
+def _engine_errors(run_id: str) -> Iterator[None]:
+    """An `EngineError` leaves the run interrupted, for `resume` (section 8)."""
+    try:
+        yield
+    except EngineError as error:
+        typer.echo(f"error: {error}", err=True)
+        typer.echo(
+            f"run {run_id} was left interrupted; lasagna resume {run_id}", err=True
+        )
+        raise typer.Exit(EXIT_FAILED) from None
 
 
 def require_project_root() -> Path:
@@ -362,7 +377,8 @@ def _start_from_snapshot(
             base_commit=commit,
             bind=bind,
         )
-        code = Engine(context, writer).drive()
+        with _engine_errors(chosen):
+            code = Engine(context, writer).drive()
     finally:
         run_lock.release()
     _report(context, code)
@@ -463,7 +479,9 @@ def _decide(chain: list[Session], locks: LockSet, full: str, value: str) -> None
     session.writer.append(
         "decision", phase=full, kind=wait.for_, by=wait.by, value=value
     )
-    _report(top.ctx, Engine(top.ctx, top.writer, locks=locks).drive())
+    with _engine_errors(top.ctx.run_id):
+        code = Engine(top.ctx, top.writer, locks=locks).drive()
+    _report(top.ctx, code)
 
 
 RunPhaseArgs = Annotated[
@@ -490,11 +508,12 @@ def _manual_command(args: list[str] | None, action) -> None:
                 raise _fail(f"run '{run_id}' is {state.status}; nothing to do")
             phase_id = _open_manual_phase(ctx, state, full)
             engine = Engine(ctx, session.writer, locks=locks)
-            code = action(engine, ctx.pipeline.phase(phase_id))
-            if code is None or len(chain) > 1:
-                # What happened in a child run reaches its parents only when the
-                # root run is driven again.
-                code = Engine(top.ctx, top.writer, locks=locks).drive()
+            with _engine_errors(top.ctx.run_id):
+                code = action(engine, ctx.pipeline.phase(phase_id))
+                if code is None or len(chain) > 1:
+                    # What happened in a child run reaches its parents only when
+                    # the root run is driven again.
+                    code = Engine(top.ctx, top.writer, locks=locks).drive()
             _report(top.ctx, code)
     except RefError as error:
         raise _fail(str(error)) from None
@@ -595,6 +614,63 @@ def _lock_tree(root: Path, locks: LockSet, run_id: str) -> list[EventWriter]:
             raise RunBusyError(rid) from None
         writers.append(EventWriter(run_log_path(root, rid), rid, lock))
     return writers
+
+
+def _check_resumable(run_id: str, status: str) -> None:
+    """Exit 2 unless the run is `failed` or `running` (interrupted)."""
+    if status in ("done", "cancelled"):
+        raise _fail(
+            f"run '{run_id}' is {status}; "
+            "only a failed or interrupted run can be resumed"
+        )
+    if status == "waiting":
+        raise _fail(
+            f"run '{run_id}' is waiting for a human; "
+            "use lasagna decide or lasagna phase"
+        )
+
+
+def _resumable(root: Path) -> Callable:
+    """A root run that failed, or that is `running` with nobody driving it."""
+
+    def accept(tree) -> bool:
+        if tree.status == "failed":
+            return True
+        lock = run_lock_path(root, tree.state.run_id)
+        return tree.status == "running" and FileLock.is_free(lock)
+
+    return accept
+
+
+@app.command()
+@interruptible
+def resume(
+    run: Annotated[
+        str | None,
+        typer.Argument(help="Root run id. Omit it when only one run can be resumed."),
+    ] = None,
+) -> None:
+    """Resume a failed or interrupted run from its last recorded commit."""
+    root = require_project_root()
+    try:
+        run_id = resolve_run(root, run, _resumable(root), "resumable")
+        _refuse_child(root, run_id, "resume")
+        tree = load_run_tree(root, run_id, definition_loader=None)
+        _check_resumable(run_id, tree.status)
+        with LockSet(root) as locks, open_chain(root, run_id, locks) as chain:
+            session = chain[0]
+            # Again, now that the lock is ours: the run may have moved on.
+            _check_resumable(run_id, session.state().status)
+            prepare_run(root, session.ctx, session.writer)
+            with _engine_errors(run_id):
+                code = Engine(session.ctx, session.writer, locks=locks).drive()
+            _report(session.ctx, code)
+    except RefError as error:
+        raise _fail(str(error)) from None
+    except RunBusyError:
+        raise _fail("run is being advanced by another command") from None
+    except (CorruptLogError, GitError, DefinitionError) as error:
+        raise _fail(str(error)) from None
 
 
 @app.command()

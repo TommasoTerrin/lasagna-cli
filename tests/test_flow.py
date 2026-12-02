@@ -178,8 +178,9 @@ def test_skipped_phase_with_a_single_child_lets_it_run(project: Path) -> None:
     assert next_step(pipeline, state(skipped("a"))) == Execute("b")
 
 
-def test_no_step_after_a_failed_phase(project: Path) -> None:
+def test_no_step_after_a_failed_phase_of_a_failed_run(project: Path) -> None:
     pipeline = build(project, phase("a"), phase("b", "a"))
     failed = ("phase_failed", {"phase": "p/a", "reason": "exit_code"})
+    closed = ("run_completed", {"status": "failed", "outputs": {}})
     with pytest.raises(ValueError):
-        next_step(pipeline, state(started("a"), failed))
+        next_step(pipeline, state(started("a"), failed, closed))

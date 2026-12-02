@@ -13,6 +13,7 @@ from lasagna_cli.gitops import GitError, head_commit, merge_branch, remove_workt
 from lasagna_cli.ids import child_run_id
 from lasagna_cli.locking import LockSet
 from lasagna_cli.model import Phase
+from lasagna_cli.resume import prepare_run
 from lasagna_cli.runenv import EXIT_OK, EXIT_WAITING, EngineError, RunContext, RunEnv
 from lasagna_cli.runs import run_log_path
 from lasagna_cli.runstart import begin_run
@@ -147,12 +148,15 @@ class SubPipelines:
         iteration: int,
         *,
         reenter: bool,
+        retry: bool = False,
     ) -> Merged | int:
         """Run (or go on with) the child of `iteration`; `Merged` or an exit code.
 
         A fresh iteration records `phase_started` first. With `reenter` the
         phase is already running and its child is opened again: it is driven on,
         merged if it is done, or the parent phase fails with it if it ended badly.
+        With `retry` (a resumed run) a child that failed, or that a dead process
+        left running, is resumed instead: its own `run_resumed`, closing, reset.
         """
         run = self.run
         child_id = child_run_id(run.ctx.run_id, phase.id, iteration)
@@ -175,6 +179,9 @@ class SubPipelines:
             state = derive_state(read_events(handle.writer.path))
             if state.status == "done":
                 return self._merge(phase, state)
+            if retry and state.status in ("failed", "running"):
+                prepare_run(run.ctx.root, handle.ctx, handle.writer)
+                return self._drive(phase, handle)
             if state.status in ("failed", "cancelled"):
                 return self._child_ended(phase, state)
             return self._drive(phase, handle)

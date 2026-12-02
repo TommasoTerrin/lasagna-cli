@@ -40,6 +40,9 @@ class PhaseState:
     reason: str | None
     detail: str | None
     decisions: tuple[DecisionRecord, ...]
+    # A `phase_completed` came after the latest `phase_started`, whatever event
+    # follows it (a failed `route` is `phase_completed` then `phase_failed`).
+    completed: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,7 @@ class _Phase:
     reason: str | None = None
     detail: str | None = None
     decisions: list[DecisionRecord] = field(default_factory=list)
+    completed: bool = False
 
     def freeze(self) -> PhaseState:
         return PhaseState(
@@ -103,6 +107,7 @@ class _Phase:
             reason=self.reason,
             detail=self.detail,
             decisions=tuple(self.decisions),
+            completed=self.completed,
         )
 
 
@@ -154,8 +159,15 @@ def derive_state(events: list[dict]) -> RunState:
             current.duration_ms = None
             current.reason = None
             current.detail = None
+            current.completed = False
+            if event["iteration"] == 1 and event["mode"] != "pipeline":
+                # A new attempt: the loop decisions of the earlier one are void.
+                # (A sub-pipeline phase is retried at its interrupted iteration,
+                # with its child, so what it decided stays.)
+                current.decisions = [d for d in current.decisions if d.kind != "loop"]
         elif kind == "phase_completed":
             current = phase(event["phase"])
+            current.completed = True
             current.state = "done"
             current.outputs = dict(event["outputs"])
             current.commit = event["commit"]
