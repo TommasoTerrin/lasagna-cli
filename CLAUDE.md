@@ -86,6 +86,8 @@ Ask before adding a runtime dependency.
 - One branch per milestone. Stop at the end of each milestone for review and
   do not start the next one without approval.
 - Small commits with imperative English messages.
+- After every task commit, push the branch, so the work is always on GitHub too
+  (pushing a work branch does not trigger CI).
 - A task is done only when tests are green and ruff is clean.
 - Never pipe test or lint commands (for example into tail): check their exit
   code directly.
